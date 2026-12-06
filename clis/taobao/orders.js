@@ -1,6 +1,28 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError } from '@jackwener/opencli/errors';
 
+const EMPTY_ORDER_MARKERS = [
+  '没有找到符合条件的订单',
+  '暂无订单',
+  '暂时还没有购买任何宝贝',
+];
+
+function isEmptyOrderPageText(text) {
+  const raw = String(text || '');
+  return EMPTY_ORDER_MARKERS.some((marker) => raw.includes(marker));
+}
+
+function evaluateAuthHydrationProbe(probe) {
+  if (!probe) return { isAuth: false, ready: false };
+  const isAuth = Boolean(probe.hasShell || probe.hasOrders || probe.hasEmpty);
+  const ready = Boolean(probe.hasOrders || probe.hasEmpty);
+  return { isAuth, ready };
+}
+
+function shouldThrowUnhydrated({ pageIndex, pageOrdersLength, startPage, query, statusFilter, emptyState }) {
+  return pageIndex === 1 && pageOrdersLength === 0 && startPage === 1 && !query && !statusFilter && !emptyState;
+}
+
 export const command = cli({
   site: 'taobao',
   name: 'orders',
@@ -39,23 +61,28 @@ export const command = cli({
 
     await page.goto('https://buyertrade.taobao.com/trade/itemlist/list_bought_items.htm');
 
-    // Poll for SPA hydration & SSO bounce completion (up to 12s) instead of rigid 3.5s sleep
+    // Poll for SPA hydration & SSO bounce completion (up to 15s), waiting for actual order rows or explicit empty state
     let isAuth = false;
     const authPollStart = Date.now();
     await page.wait(1.0);
-    while (Date.now() - authPollStart < 12000) {
+    while (Date.now() - authPollStart < 15000) {
       const probe = await page.evaluate(`
         (() => {
           const href = window.location.href || '';
           const text = document.body?.innerText || '';
-          const hasMarker = text.includes('已买到的宝贝') || text.includes('所有订单') || /订单号:\\s*\\d+/.test(text);
+          const hasShell = text.includes('已买到的宝贝') || text.includes('所有订单');
+          const hasOrders = /订单号:\\s*\\d+/.test(text);
+          const hasEmpty = text.includes('没有找到符合条件的订单') || text.includes('暂无订单') || text.includes('暂时还没有购买任何宝贝');
           const isLogin = href.includes('login.taobao.com') || href.includes('passport.taobao.com');
-          return { hasMarker, isLogin };
+          return { hasShell, hasOrders, hasEmpty, isLogin };
         })()
       `);
-      if (probe && probe.hasMarker) {
+      const status = evaluateAuthHydrationProbe(probe);
+      if (status.isAuth) {
         isAuth = true;
-        break;
+        if (status.ready) {
+          break;
+        }
       }
       if (probe && probe.isLogin && Date.now() - authPollStart >= 3000) {
         break;
@@ -223,6 +250,25 @@ export const command = cli({
         })()
       `);
 
+      if (p === 1 && pageOrders.length === 0 && startPage === 1 && !query && !statusFilter) {
+        const emptyState = await page.evaluate(`
+          (() => {
+            const text = document.body?.innerText || '';
+            return text.includes('没有找到符合条件的订单') || text.includes('暂无订单') || text.includes('暂时还没有购买任何宝贝');
+          })()
+        `);
+        if (shouldThrowUnhydrated({
+          pageIndex: p,
+          pageOrdersLength: pageOrders.length,
+          startPage,
+          query,
+          statusFilter,
+          emptyState,
+        })) {
+          throw new Error('淘宝订单列表未完成水合渲染 (未检测到订单号或空状态提示)');
+        }
+      }
+
       for (const ord of pageOrders) {
         if (!allOrders.some(existing => existing.order_id === ord.order_id)) {
           allOrders.push(ord);
@@ -284,3 +330,10 @@ export const command = cli({
     return filtered.slice(0, limit);
   }
 });
+
+export const __test__ = {
+  EMPTY_ORDER_MARKERS,
+  isEmptyOrderPageText,
+  evaluateAuthHydrationProbe,
+  shouldThrowUnhydrated,
+};

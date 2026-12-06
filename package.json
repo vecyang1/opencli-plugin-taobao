@@ -5,7 +5,8 @@
   "type": "module",
   "main": "opencli-plugin.json",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "install-adapters": "bash scripts/install-adapters.sh"
   },
   "keywords": [
     "opencli",

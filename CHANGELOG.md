@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2026-12-07] - 2026-12-07
+
+### Fixed
+- `orders.js`: Synced runtime SPA hydration polling upgrade (15s timeout, waiting for actual `hasOrders || hasEmpty` instead of premature break on SPA shell `hasShell`, and throwing an explicit hydration error when page 1 yields zero orders without an empty-state marker) back into SSOT repo and exported `__test__` helpers.
+
+### Hardened
+- `tests/orders_hydration.test.js`: Added deterministic contract tests covering `evaluateAuthHydrationProbe`, `isEmptyOrderPageText`, and `shouldThrowUnhydrated`.
+- `scripts/install-adapters.sh` & `AGENTS.md`: Added unified `npm run install-adapters` deployment script and SSOT anti-drift rule prohibiting direct edits to `~/.opencli/clis/taobao`.
+- `.github/workflows/ci.yml`: Added automated Node 22 CI workflow running `npm test` on push/PR.
+
 ## [2026-11-28] - 2026-11-28
 
 ### Fixed
