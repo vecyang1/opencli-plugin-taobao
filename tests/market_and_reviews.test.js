@@ -95,4 +95,29 @@ describe('Taobao Market Multi-Page Card Extraction & Structured Reviews', () => 
     assert.equal(reviews[0].photos[0], 'https://img.alicdn.com/imgextra/mock_pic.jpg');
     assert.equal(reviews[1].content, '挺好的');
   });
+
+  test('detail.js extracts seller_id, shop_id, shop_url and wires SKU prop_path (JustOneAPI v12 parity)', async () => {
+    const mod = await importAdapterWithStubs(DETAIL_PATH);
+    assert.ok(mod.__test__?.extractSellerMeta, 'detail.js must export __test__.extractSellerMeta');
+
+    const metaFromContext = mod.__test__.extractSellerMeta({
+      seller: { userId: '2200887766', shopId: '11223344' },
+      componentsVO: { storeCardVO: { shopLink: '//shop11223344.taobao.com/' } },
+    });
+    assert.deepEqual(metaFromContext, {
+      seller_id: '2200887766',
+      shop_id: '11223344',
+      shop_url: 'https://shop11223344.taobao.com/',
+    });
+
+    const metaFromDom = mod.__test__.extractSellerMeta({}, '//shop99887766.taobao.com');
+    assert.deepEqual(metaFromDom, {
+      seller_id: null,
+      shop_id: '99887766',
+      shop_url: 'https://shop99887766.taobao.com',
+    });
+
+    const src = fs.readFileSync(DETAIL_PATH, 'utf-8');
+    assert.match(src, /prop_path:\s*sku\.propPath/, 'detail.js must include prop_path in sku_variants');
+  });
 });

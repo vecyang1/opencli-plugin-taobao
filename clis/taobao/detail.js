@@ -160,6 +160,38 @@ function enrichDetailWithSkuUrls(detailData, { itemId, requestedUrl = '', reques
   };
 }
 
+function extractSellerMeta(res, domShopHref = '') {
+  const seller = res?.seller || {};
+  const storeCard = res?.componentsVO?.storeCardVO || {};
+  const sellerIdRaw = seller.userId || seller.sellerId || storeCard.sellerId || storeCard.userId || '';
+  const sellerId = /^\d+$/.test(String(sellerIdRaw).trim()) ? String(sellerIdRaw).trim() : null;
+
+  let shopIdRaw = seller.shopId || seller.shopID || storeCard.shopId || storeCard.shopID || '';
+  let shopUrlRaw = storeCard.shopUrl || storeCard.shopLink || seller.shopUrl || seller.taoShopUrl || domShopHref || '';
+  if (typeof shopUrlRaw === 'string') {
+    shopUrlRaw = shopUrlRaw.trim();
+    if (shopUrlRaw.startsWith('//')) shopUrlRaw = 'https:' + shopUrlRaw;
+    if (shopUrlRaw.startsWith('http://')) shopUrlRaw = 'https://' + shopUrlRaw.slice(7);
+  } else {
+    shopUrlRaw = '';
+  }
+
+  if (!shopIdRaw && shopUrlRaw) {
+    const m = shopUrlRaw.match(/shop(\d+)\.(?:taobao|tmall)\.com/i);
+    if (m) shopIdRaw = m[1];
+  }
+  const shopId = /^\d+$/.test(String(shopIdRaw).trim()) ? String(shopIdRaw).trim() : null;
+  const shopUrl = /^https:\/\//i.test(shopUrlRaw)
+    ? shopUrlRaw
+    : (shopId ? `https://shop${shopId}.taobao.com` : null);
+
+  return {
+    seller_id: sellerId,
+    shop_id: shopId,
+    shop_url: shopUrl,
+  };
+}
+
 function parseRateVoReviews(rateVO) {
   if (!rateVO || typeof rateVO !== 'object') return [];
   const rawItems = Array.isArray(rateVO?.group?.items)
@@ -343,7 +375,10 @@ export const command = cli({
         if (/Captcha Interception|安全验证|滑块|访问受限/i.test(rawTitle)) rawTitle = '';
         const title = String(rawTitle || '').replace(/[\\r\\n]+/g, ' ').replace(/^【[^】]+】/, '').trim();
 
-        // 2. Shop Info & Seller
+        // 2. Shop Info & Seller (absorbs JustOneAPI v12 sellerInfo fields)
+        const extractSellerMeta = ${extractSellerMeta.toString()};
+        const domShopAnchor = document.querySelector('a[href*="shop.taobao.com"], a[href*="store.taobao.com"], [class*="shopHeader--"] a[href], [class*="ShopInfo--"] a[href]');
+        const sellerMeta = extractSellerMeta(res, domShopAnchor ? (domShopAnchor.getAttribute('href') || '') : '');
         let shopName = res?.componentsVO?.storeCardVO?.shopName || res?.seller?.shopName || res?.seller?.sellerNick || '淘宝店铺';
         let shopRating = '4.8';
         let shopService = [];
@@ -481,6 +516,7 @@ export const command = cli({
                 index: idx,
                 sku_id: String(sku.skuId),
                 has_real_sku_id: true,
+                prop_path: sku.propPath ? String(sku.propPath) : null,
                 name,
                 price: skuPrice,
                 original_price: skuOrigPrice && skuOrigPrice > skuPrice ? skuOrigPrice : null,
@@ -693,7 +729,7 @@ export const command = cli({
 
           // 10b. Try rate.tmall.com JSONP fallback if reviews still sparse
           if (reviewData.reviews.length < 3) {
-            let sellerId = String(res?.seller?.userId || res?.seller?.sellerId || '');
+            let sellerId = sellerMeta.seller_id || '';
             if (!sellerId) {
               const pageHtml = document.documentElement.innerHTML || '';
               const sm = pageHtml.match(/sellerId['":\\s]+['"]?(\\d+)/) || pageHtml.match(/userId['":\\s]+['"]?(\\d+)/);
@@ -757,6 +793,9 @@ export const command = cli({
           price: basePrice,
           original_price: originalPrice > basePrice ? originalPrice : null,
           shop: String(shopName || '').trim(),
+          seller_id: sellerMeta.seller_id,
+          shop_id: sellerMeta.shop_id,
+          shop_url: sellerMeta.shop_url,
           shop_rating: String(shopRating || '4.8'),
           shop_service: shopService,
           location,
@@ -791,5 +830,6 @@ export const __test__ = {
   buildTaobaoSkuUrl,
   pickDefaultSkuId,
   enrichDetailWithSkuUrls,
+  extractSellerMeta,
   parseRateVoReviews,
 };

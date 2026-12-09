@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2026-12-10] - 2026-12-10
+
+### Added
+- `detail.js`: Absorbed JustOneAPI `product-details-v12` seller & SKU metadata fields into `taobao detail` (`seller_id`, `shop_id`, `shop_url` via exported `extractSellerMeta`, plus `prop_path` on `sku_variants`).
+- `tests/market_and_reviews.test.js`: Added deterministic unit test verifying `extractSellerMeta` and `prop_path` contract.
+
 ## [2026-12-07] - 2026-12-07
 
 ### Fixed
