@@ -1,5 +1,5 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { AuthRequiredError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CliError } from '@jackwener/opencli/errors';
 
 function extractItemIdFromAttrs({ id = '', spmActId = '', dataNid = '', href = '' } = {}) {
   const candidates = [id, spmActId, dataNid];
@@ -28,6 +28,119 @@ function normalizeMarketItemUrl(rawHref, itemId) {
   return `https://item.taobao.com/item.htm?id=${encodeURIComponent(id)}`;
 }
 
+// This check is local to the existing document. Never request a guessed page
+// after a failed click, a login redirect or a challenge.
+function searchStatus(query, expectedPage, switching) {
+  const href = new URL(window.location.href);
+  const title = document.title || '';
+  const text = document.body?.innerText || '';
+  const challenge = Array.from(
+    document.querySelectorAll('#nc_1_wrapper, .nc-container, #nocaptcha, #baxia-dialog-content, #punish')
+  ).some((node) => {
+    if (node.closest('[hidden], [aria-hidden="true"]')) return false;
+    const style = getComputedStyle(node),
+      rect = node.getBoundingClientRect();
+    return style.visibility !== 'hidden' && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0;
+  });
+  if (
+    /^(sec|verify)\.(taobao|tmall)\.com$/i.test(href.hostname) ||
+    /\/(punish|captcha|verify)(\/|$)/i.test(href.pathname) ||
+    href.searchParams.has('_____tmd_____') ||
+    href.searchParams.has('x5sec') ||
+    /安全验证|滑块验证|访问受限|账户异常|帐号异常|账号异常|captcha|security verification/i.test(title) ||
+    /按住滑块|RGV587|滑动滑块完成验证/.test(text) ||
+    challenge
+  )
+    return 'blocked';
+  if (
+    /^(login|passport)\.(taobao|tmall|alibaba)\.com$/i.test(href.hostname) ||
+    /^(登录|登入)(\s|[-_—]|$)/.test(title) ||
+    (/亲，请登录|登录后查看/.test(text) && !/所有宝贝|综合/.test(text))
+  )
+    return 'login';
+  if (href.protocol !== 'https:' || href.hostname !== 's.taobao.com' || href.pathname !== '/search')
+    return 'unexpected';
+  if (query != null && (href.searchParams.getAll('q').length !== 1 || href.searchParams.get('q') !== query)) {
+    return 'query_changed';
+  }
+  if (expectedPage != null) {
+    const marker = document.querySelector(
+      '.next-pagination-item.next-current, .ant-pagination-item-active, nav [aria-current="page"]'
+    );
+    const pageNumbers = [...href.searchParams.getAll('page'), ...href.searchParams.getAll('pageNum')];
+    if (marker) pageNumbers.push((marker.innerText || '').trim());
+    if (!pageNumbers.length && expectedPage > 1) return 'page_unknown';
+    for (const value of pageNumbers) {
+      if (!/^[1-9]\d*$/.test(value)) return 'page_unknown';
+      if (Number(value) === expectedPage) continue;
+      if (switching && Number(value) === expectedPage - 1) return 'pending';
+      return 'page_changed';
+    }
+  }
+  if (/没有找到相关商品|暂无相关商品|没有找到相关宝贝|没有找到符合.{0,15}的商品/.test(text)) return 'empty';
+  if (/没有更多了|没有更多商品|已显示全部结果|已经到底了/.test(text)) return 'last';
+  return 'ok';
+}
+
+async function checkSearch(page, query, expectedPage, switching = false) {
+  const args = JSON.stringify([query, expectedPage, switching]);
+  const status = await page.evaluate('(' + searchStatus.toString() + ')(...' + args + ')');
+  return validateSearch(status, query != null);
+}
+
+function validateSearch(status, requireResults) {
+  if (status === 'blocked')
+    throw new CliError(
+      'SECURITY_BLOCK',
+      '淘宝要求人工验证，已停止整次搜索',
+      '在浏览器中完成验证后再手动继续，当前结果可能不完整。'
+    );
+  if (status === 'login') throw new AuthRequiredError('taobao.com', '搜索需要已登录的淘宝会话');
+  if (status === 'query_changed') throw new CliError('MARKET_QUERY_MISMATCH', '搜索词已改变，已停止搜索');
+  if (status === 'page_changed' || status === 'page_unknown') {
+    throw new CliError('PAGINATION_UNCONFIRMED', '无法确认当前页码，已停止搜索');
+  }
+  if (requireResults && !['ok', 'empty', 'last', 'pending'].includes(status)) {
+    throw new CliError('MARKET_NOT_READY', '当前页面不再是淘宝搜索结果');
+  }
+  return status;
+}
+
+// On navigation OpenCLI may replay evaluate(). A second click could skip a page.
+async function clickNextOnce(page, query, expression) {
+  if (typeof page.evaluateOnce !== 'function') {
+    throw new CliError('SINGLE_EXECUTION_REQUIRED', '当前浏览器桥无法保证单次操作，已停止翻页');
+  }
+  let outcome;
+  try {
+    outcome = await page.evaluateOnce(expression);
+  } catch {
+    await checkSearch(page, query);
+    throw new CliError('PAGINATION_UNCONFIRMED', '无法确认翻页结果，已停止，不重复点击');
+  }
+  if (typeof outcome === 'object' && outcome?.guard) validateSearch(outcome.guard, true);
+  return outcome;
+}
+
+// Page count and item count are independent. A card count per page is not a limit.
+function searchBounds(kwargs) {
+  function positive(value, max = Number.MAX_SAFE_INTEGER) {
+    if (value == null) return null;
+    const n = Number(value);
+    if (!Number.isSafeInteger(n) || n < 1 || n > max) {
+      throw new CliError('INVALID_PAGINATION', '页数和上限须为 1 到 20 的整数，商品数必须为正整数');
+    }
+    return n;
+  }
+  const pages = positive(kwargs.pages, 20);
+  const cap = positive(kwargs['max-pages'] ?? kwargs.maxPages, 20);
+  const requestedLimit = positive(kwargs.limit);
+  const defaultSearch = !kwargs.all && pages == null && requestedLimit == null;
+  const maxPages = Math.min(pages ?? (defaultSearch ? 3 : cap ?? 10), cap ?? 20);
+  const limit = requestedLimit ?? (defaultSearch ? 80 : null);
+  return { maxPages, limit };
+}
+
 export const command = cli({
   site: 'taobao',
   name: 'market',
@@ -39,10 +152,10 @@ export const command = cli({
   navigateBefore: false,
   args: [
     { name: 'query', positional: true, required: true, help: '商品搜索关键词，例如: 背带裙、充电宝' },
-    { name: 'pages', type: 'int', required: false, help: '抓取页数 (默认按 limit 自动翻页，每页约 44-50 件商品)' },
-    { name: 'limit', type: 'int', required: false, help: '返回商品最大数量 (默认 80，自动翻页)' },
-    { name: 'max-pages', type: 'int', required: false, help: '最大翻页上限 (默认 10，支持 1-20)' },
-    { name: 'all', type: 'bool', default: false, help: '是否深度翻页抓取 (最多抓取 10 页)' },
+    { name: 'pages', type: 'int', required: false, help: '读取 1 到 20 页，未指定商品数时返回页内全部去重商品' },
+    { name: 'limit', type: 'int', required: false, help: '去重后最多返回的商品数，默认搜索最多 80 件、3 页' },
+    { name: 'max-pages', type: 'int', required: false, help: '硬性页数上限，1 到 20 页。与 pages 同时使用取较小值' },
+    { name: 'all', type: 'bool', default: false, help: '读到末页或页数上限，默认最多 10 页。仍遵守显式 pages、limit 和 max-pages' },
     { name: 'sort', required: false, help: '排序规则: default (综合), sale-desc (销量高到低), price-asc (价格低到高), price-desc (价格高到低)' },
     { name: 'tab', required: false, help: '频道筛选: all (所有宝贝), mall (天猫)' },
     { name: 'min-price', type: 'float', required: false, help: '最低价格筛选 (元)' },
@@ -66,38 +179,7 @@ export const command = cli({
       throw new Error('请提供搜索关键词');
     }
 
-    const isAll = Boolean(kwargs.all);
-    const rawLimit = (kwargs.limit !== undefined && kwargs.limit !== null && kwargs.limit !== '') ? Number(kwargs.limit) : NaN;
-    const hasExplicitLimit = Number.isFinite(rawLimit) && rawLimit > 0;
-
-    const rawPages = (kwargs.pages !== undefined && kwargs.pages !== null && kwargs.pages !== '') ? Number(kwargs.pages) : NaN;
-    const hasExplicitPages = Number.isFinite(rawPages) && rawPages > 0;
-
-    const rawMaxPages = (kwargs['max-pages'] !== undefined && kwargs['max-pages'] !== null && kwargs['max-pages'] !== '')
-      ? Number(kwargs['max-pages'])
-      : ((kwargs.maxPages !== undefined && kwargs.maxPages !== null && kwargs.maxPages !== '') ? Number(kwargs.maxPages) : NaN);
-    const hasExplicitMaxPages = Number.isFinite(rawMaxPages) && rawMaxPages > 0;
-    const maxPagesCap = hasExplicitMaxPages
-      ? Math.max(1, Math.min(20, Math.floor(rawMaxPages)))
-      : Math.min(20, Math.max(10, hasExplicitLimit ? Math.ceil(rawLimit / 25) : 10));
-
-    let limit;
-    let maxPages;
-
-    if (isAll) {
-      limit = Math.min(500, maxPagesCap * 50);
-      maxPages = maxPagesCap;
-    } else if (hasExplicitPages) {
-      const p = Math.max(1, Math.min(Math.floor(rawPages), maxPagesCap));
-      maxPages = p;
-      limit = hasExplicitLimit ? Math.max(1, Math.floor(rawLimit)) : p * 48;
-    } else if (hasExplicitLimit) {
-      limit = Math.max(1, Math.floor(rawLimit));
-      maxPages = maxPagesCap;
-    } else {
-      limit = 80;
-      maxPages = Math.min(3, maxPagesCap);
-    }
+    const { maxPages, limit } = searchBounds(kwargs);
 
     let sortParam = '';
     if (kwargs.sort === 'sale-desc' || kwargs.sort === 'sales') {
@@ -124,38 +206,15 @@ export const command = cli({
     }
 
     const searchUrl = 'https://s.taobao.com/search?q=' + encodeURIComponent(query) + sortParam + tabParam + priceParam;
+    const href=await page.getCurrentUrl?.();
+    if (href && /^https?:\/\//.test(href)) await checkSearch(page);
     await page.goto(searchUrl);
     await page.wait(3.5);
 
     const allItems = [];
     const seenIds = new Set();
-    let consecutiveZeroNewPages = 0;
-
     for (let p = 1; p <= maxPages; p++) {
-      const pageSecurityStatus = await page.evaluate(`
-        (() => {
-          const href = window.location.href || '';
-          if (href.includes('login.taobao.com') || window.location.hostname.includes('login')) {
-            return { error: 'AUTH_REQUIRED', message: '淘宝搜索市场数据需要已登录的浏览器会话' };
-          }
-          const text = document.body ? (document.body.innerText || '') : '';
-          if (text.includes('亲，请登录') || (text.includes('登录') && !text.includes('所有宝贝') && !text.includes('综合'))) {
-            return { error: 'AUTH_REQUIRED', message: '淘宝搜索市场数据需要已登录的浏览器会话' };
-          }
-          if (href.includes('sec.taobao.com') || text.includes('按住滑块') || text.includes('RGV587') || document.querySelector('#nc_1_wrapper, .nc-container')) {
-            return { error: 'CAPTCHA_REQUIRED', message: '触发淘宝人机验证滑块，请在浏览器中滑动完成验证后重试' };
-          }
-          return null;
-        })()
-      `);
-
-      if (pageSecurityStatus) {
-        if (pageSecurityStatus.error === 'AUTH_REQUIRED') {
-          throw new AuthRequiredError(pageSecurityStatus.message);
-        }
-        throw new Error('CAPTCHA_REQUIRED: ' + pageSecurityStatus.message);
-      }
-
+      await checkSearch(page, query, p);
       for (const ratio of [0.25, 0.5, 0.75, 1.0]) {
         await page.evaluate(`
           (() => {
@@ -163,6 +222,7 @@ export const command = cli({
           })()
         `);
         await page.wait(0.55);
+        await checkSearch(page, query, p);
       }
 
       const pageItems = await page.evaluate(`
@@ -303,8 +363,12 @@ export const command = cli({
         })()
       `);
 
+      const status = await checkSearch(page, query, p);
+      if (!pageItems.length) {
+        if (p===1 && status==='empty') break;
+        throw new CliError('MARKET_NOT_READY','第 '+p+' 页未读取到可确认的商品，不能视为无结果');
+      }
       const prevTotal = allItems.length;
-      const prevFingerprint = pageItems.slice(0, 3).map(it => it.item_id).join(',');
       for (const item of pageItems) {
         if (!seenIds.has(item.item_id)) {
           seenIds.add(item.item_id);
@@ -315,22 +379,22 @@ export const command = cli({
           });
         }
       }
-      const addedThisPage = allItems.length - prevTotal;
-      if (p > 1 && addedThisPage === 0) consecutiveZeroNewPages += 1;
-      else consecutiveZeroNewPages = 0;
+      if (allItems.length === prevTotal) {
+        throw new CliError('PAGINATION_STALLED','翻页后没有新增商品，未完成第 '+p+' 页');
+      }
+      if ((limit != null && allItems.length >= limit) || p >= maxPages || status === 'last') break;
 
-      if (allItems.length >= limit || p >= maxPages || pageItems.length === 0 || consecutiveZeroNewPages >= 2) break;
-
-      const hasNext = await page.evaluate(`
+      const hasNext = await clickNextOnce(page, query, `
         (() => {
+          const guard = (${searchStatus.toString()})(${JSON.stringify(query)}, ${p}, false);
+          if (guard === 'last') return 'last';
+          if (guard !== 'ok') return { guard };
           const selectors = [
             'button.next-pagination-item.next-next',
             '.next-pagination-item.next-next button',
             '.next-pagination-item.next-next a',
             '.next-pagination-item.next-next',
             'button.next-next',
-            'button.next-btn',
-            'a.next-btn',
             '.next-pagination-item-next',
             'button[aria-label="下一页"]',
             'button[aria-label="Next Page"]',
@@ -350,7 +414,11 @@ export const command = cli({
           }
           if (nextBtn) {
             const container = nextBtn.closest('.next-pagination-item, .ant-pagination-next') || nextBtn;
-            const isDisabled = nextBtn.disabled ||
+            const isDisabled = nextBtn.disabled || container.disabled ||
+              container.classList.contains('next-disabled') ||
+              nextBtn.classList.contains('next-btn-disabled') ||
+              nextBtn.classList.contains('next-disabled') ||
+              container.classList.contains('ant-pagination-disabled') ||
               nextBtn.classList.contains('disabled') ||
               (nextBtn.getAttribute('aria-disabled') === 'true') ||
               container.classList.contains('disabled') ||
@@ -358,48 +426,37 @@ export const command = cli({
             if (!isDisabled) {
               nextBtn.scrollIntoView({ block: 'center' });
               nextBtn.click();
-              return true;
+              return 'clicked';
             }
+            return 'last';
           }
-          return false;
+          return 'missing';
         })()
       `);
 
-      if (hasNext) {
+      await checkSearch(page, query);
+      if (hasNext === 'last') break;
+      if (hasNext === 'clicked') {
         let flipped = false;
-        const targetPage = p + 1;
         for (let waitStep = 0; waitStep < 12; waitStep++) {
           await page.wait(0.6);
-          const flipCheck = await page.evaluate(`
-            (() => {
-              const cur = document.querySelector('.next-pagination-item.next-current, .ant-pagination-item-active');
-              const curNum = cur && cur.innerText ? parseInt(cur.innerText.trim(), 10) : null;
-              const topIds = Array.from(document.querySelectorAll('[id^="item_id_"]')).slice(0, 3).map(el => (el.id || '').replace(/^item_id_/, ''));
-              return {
-                curNum: Number.isFinite(curNum) ? curNum : null,
-                fp: topIds.join(','),
-              };
-            })()
-          `);
-          if (flipCheck?.curNum === targetPage || (flipCheck?.fp && prevFingerprint && flipCheck.fp !== prevFingerprint)) {
+          const state = await checkSearch(page, query, p + 1, true);
+          if (state !== 'pending') {
             flipped = true;
             await page.wait(0.8);
             break;
           }
         }
         if (!flipped) {
-          const nextPageUrl = searchUrl + (searchUrl.includes('?') ? '&' : '?') + 's=' + (p * 44) + '&page=' + (p + 1);
-          await page.goto(nextPageUrl);
-          await page.wait(2.5);
+          throw new CliError('PAGINATION_STALLED','下一页未切换，已停止搜索');
         }
       } else {
-        const nextPageUrl = searchUrl + (searchUrl.includes('?') ? '&' : '?') + 's=' + (p * 44) + '&page=' + (p + 1);
-        await page.goto(nextPageUrl);
-        await page.wait(2.5);
+        throw new CliError('PAGINATION_UNCONFIRMED','不能确认第 '+p+' 页是否末页，已停止搜索',
+          '核对搜索页状态，只需当前页时可指定 --pages 1。');
       }
     }
 
-    return allItems.slice(0, limit);
+    return limit == null ? allItems : allItems.slice(0, limit);
   },
 });
 

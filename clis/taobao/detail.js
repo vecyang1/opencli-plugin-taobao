@@ -1,8 +1,13 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, CliError } from '@jackwener/opencli/errors';
 
+import fs from 'node:fs';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+
 function detectTaobaoPageState() {
-  const url = new URL(location.href);
+  const url = new URL(window.location.href);
   const title = (document.title || '').trim();
   const bodyText = document.body ? (document.body.innerText || '') : '';
   const challengeVisible = Array.from(
@@ -25,6 +30,7 @@ function detectTaobaoPageState() {
     url.searchParams.has('_____tmd_____') ||
     url.searchParams.has('x5sec') ||
     /安全验证|滑块验证|访问受限|账号异常|账户异常|captcha|security verification/i.test(title) ||
+    /按住滑块|RGV587|滑动滑块完成验证/.test(bodyText) ||
     challengeVisible
   ) {
     return 'blocked';
@@ -39,6 +45,7 @@ function detectTaobaoPageState() {
     return 'login';
   }
 
+  if (/宝贝不存在|商品不存在|商品已下架|商品已失效|页面不存在|访问错误|页面出错/.test(title)) return 'unavailable';
   return 'ok';
 }
 
@@ -225,18 +232,430 @@ function parseRateVoReviews(rateVO) {
   return out;
 }
 
+const POLICY = Object.freeze({
+  maxAgeMs: 90_000,
+  lifetimeMs: 15 * 60_000,
+  maxTargets: 20,
+  perCall: 3,
+  pauseSeconds: 6,
+});
+
+function targetFor(id, sku) {
+  const raw = String(id ?? '').trim();
+  let itemId = raw;
+  let base = null;
+  let fromUrl = null;
+  if (/^https?:\/\//i.test(raw)) {
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw new CliError('INVALID_ITEM', '无效的商品链接');
+    }
+    if (
+      !CANONICAL_TAOBAO_HOSTS.has(url.hostname) ||
+      url.username ||
+      url.password ||
+      url.port ||
+      url.searchParams.getAll('id').length !== 1
+    ) {
+      throw new CliError('INVALID_ITEM', '需要单一商品的淘宝或天猫详情链接，短链先用 resolve-link 解析');
+    }
+    itemId = url.searchParams.get('id');
+    base = url.href;
+    const ids = [...url.searchParams.getAll('skuId'), ...url.searchParams.getAll('skuid')];
+    if (ids.length > 1) throw new CliError('INVALID_SKU', '链接中有多个规格');
+    fromUrl = ids[0];
+  }
+  if (!/^\d{8,16}$/.test(itemId)) throw new CliError('INVALID_ITEM', '需要 8 至 16 位商品号');
+  const selected = sku ?? fromUrl;
+  if (selected != null && !isValidSkuId(selected)) throw new CliError('INVALID_SKU', '需要 6 至 20 位规格号');
+  const requestedSkuId = selected == null ? null : String(selected).trim();
+  // Discard tracking and unrelated URL parameters. --sku overrides the URL.
+  const targetUrl = buildTaobaoSkuUrl(resolveCanonicalBaseUrl(itemId, base), requestedSkuId);
+  return { itemId, requestedSkuId, targetUrl };
+}
+
+// Runs inside the already-open tab. Keep URL selection distinct from observed controls.
+function detailIdentity() {
+  const data = window.__ICE_APP_CONTEXT__?.loaderData?.home?.data?.res;
+  const item = data?.item?.itemId ?? data?.item?.id;
+  const enabledSelection = (el) => {
+    if (
+      el.disabled ||
+      el.matches?.(':disabled') ||
+      el.getAttribute('aria-disabled') === 'true' ||
+      el.closest?.('[aria-disabled="true"]')
+    )
+      return false;
+    if (/^(radio|checkbox)$/i.test(el.type || '') && el.checked !== true) return false;
+    return el.getAttribute('aria-checked') !== 'false' && el.getAttribute('aria-selected') !== 'false';
+  };
+  const values = Array.from(
+    document.querySelectorAll(
+      'input[name="skuId"], [data-sku-id][aria-checked="true"], [data-sku-id][aria-selected="true"]'
+    )
+  )
+    .filter(enabledSelection)
+    .map((el) => el.getAttribute('data-sku-id') || el.value);
+  let ambiguous = values.some((s) => !/^\d{6,20}$/.test(s));
+  const props = Array.from(
+    document.querySelectorAll(
+      '[data-pv][aria-checked="true"], [data-pv][aria-selected="true"], [data-pv][class^="selected--"], [data-pv][class*=" selected--"]'
+    )
+  )
+    .filter(enabledSelection)
+    .map((el) => el.getAttribute('data-pv'));
+  if (props.length) {
+    const choices = (data?.skuBase?.skus || []).filter((s) => {
+      const parts = (s.propPath || '').split(';').filter(Boolean);
+      return parts.length === props.length && parts.every((p) => props.includes(p));
+    });
+    if (
+      choices.length !== 1 ||
+      new Set(props).size !== props.length ||
+      props.some((p) => !p) ||
+      !/^\d{6,20}$/.test(choices[0]?.skuId)
+    )
+      ambiguous = true;
+    else values.push(String(choices[0].skuId));
+  }
+  const active = [...new Set(values)];
+  const matrix = data?.skuBase?.skus;
+  const unique =
+    active.length === 1 &&
+    Array.isArray(matrix) &&
+    matrix.filter((entry) => String(entry.skuId) === active[0]).length === 1;
+  return {
+    href: window.location.href,
+    item: item == null ? null : String(item),
+    sku: active[0] || null,
+    unique,
+    ambiguous: ambiguous || active.length > 1,
+    ready: document.readyState === 'complete',
+    loaded: window.performance?.timeOrigin || 0,
+  };
+}
+
+function checkState(state) {
+  if (state === 'blocked') {
+    throw new CliError('SECURITY_BLOCK', '淘宝要求人工验证，已停止读取', '在浏览器中完成验证后再手动继续。');
+  }
+  if (state === 'login') throw new AuthRequiredError('taobao.com', '淘宝需要已登录的浏览器会话');
+  if (state !== 'ok') throw new CliError('DETAIL_NOT_READY', '页面未就绪或商品已失效');
+}
+
+async function inspectDetail(page) {
+  const state = await page.evaluate('(' + detectTaobaoPageState.toString() + ')()');
+  if (state !== 'unavailable') checkState(state);
+  const snap = await page.evaluate('(' + detailIdentity.toString() + ')()');
+  return { ...snap, state };
+}
+
+function matchTarget(snap, target) {
+  let url;
+  try {
+    url = new URL(snap.href);
+  } catch {
+    return 'ITEM_MISMATCH';
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    url.port ||
+    !CANONICAL_TAOBAO_HOSTS.has(url.hostname) ||
+    url.pathname !== '/item.htm' ||
+    url.searchParams.getAll('id').length !== 1 ||
+    url.searchParams.get('id') !== target.itemId ||
+    (snap.item && snap.item !== target.itemId)
+  ) {
+    return 'ITEM_MISMATCH';
+  }
+  const variants = [...url.searchParams.getAll('skuId'), ...url.searchParams.getAll('skuid')];
+  if (
+    snap.ambiguous ||
+    variants.length > 1 ||
+    (target.requestedSkuId &&
+      ((variants[0] && variants[0] !== target.requestedSkuId) || (snap.sku && snap.sku !== target.requestedSkuId)))
+  ) {
+    return 'SKU_MISMATCH';
+  }
+  return null;
+}
+
+async function openDetail(page, target, allowReuse) {
+  const href = await page.getCurrentUrl?.();
+  if (href && /^https?:\/\//.test(href)) {
+    const snap = await inspectDetail(page);
+    const age = Date.now() - snap.loaded;
+    if (
+      allowReuse &&
+      target.requestedSkuId &&
+      snap.state === 'ok' &&
+      snap.ready &&
+      age >= 0 &&
+      age <= POLICY.maxAgeMs &&
+      matchTarget(snap, target) === null &&
+      snap.item === target.itemId &&
+      snap.unique &&
+      snap.sku === target.requestedSkuId &&
+      extractSkuIdFromUrl(snap.href) === target.requestedSkuId
+    )
+      return 'open_page';
+  }
+  await page.goto(target.targetUrl);
+  await page.wait(4.5);
+  return 'navigation';
+}
+
+async function confirmDetail(page, target) {
+  const snap = await inspectDetail(page);
+  checkState(snap.state);
+  if (!snap.ready) throw new CliError('DETAIL_NOT_READY', '商品页未加载完成，已停止核价');
+  const mismatch = matchTarget(snap, target);
+  if (mismatch) throw new CliError(mismatch, '页面与目标商品或规格不一致，停止核价');
+  return snap;
+}
+
+// Browser-side parser. Accept a complete yuan amount or integral cents only.
+// A malformed side or contradictory pair is not evidence for a price.
+function exactPrices(...offers) {
+  const prices = [];
+  for (const offer of offers) {
+    if (!offer) continue;
+    const { priceText, priceMoney } = offer;
+    const text = priceText == null ? '' : String(priceText).trim();
+    const money = priceMoney == null ? '' : String(priceMoney).trim();
+    if (!text && !money) continue;
+    let cents;
+    if (text) {
+      const match = /^(?:[¥￥]\s*)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?(?:\s*元)?$/.exec(text);
+      if (!match || !['number', 'string'].includes(typeof priceText)) return [];
+      cents = Number(match[1].replace(/,/g, '') + (match[2] || '').padEnd(2, '0'));
+    }
+    if (money) {
+      if (!/^\d+$/.test(money) || !['number', 'string'].includes(typeof priceMoney)) return [];
+      if (cents != null && cents !== Number(money)) return [];
+      cents = Number(money);
+    }
+    if (!Number.isSafeInteger(cents) || cents <= 0) return [];
+    prices.push(cents / 100);
+  }
+  return prices;
+}
+
+function summarizePrice(data, target, snap, source) {
+  const sku = target.requestedSkuId;
+  const hits = sku ? data.sku_variants.filter((v) => v.has_real_sku_id && v.sku_id === sku) : [];
+  if (sku && !hits.length) throw new CliError('SKU_NOT_FOUND', '当前商品没有可核实的目标规格');
+  if (hits.length > 1) throw new CliError('SKU_AMBIGUOUS', '同一规格号在商品中出现多次，无法确认价格');
+  const [hit] = hits;
+  const amount = hit?.price ?? null;
+  const status = !sku
+    ? 'item_only'
+    : hit.disabled
+      ? 'disabled'
+      : amount == null
+        ? 'unknown'
+        : data.price > 0 && data.price !== amount
+          ? 'conflict'
+          : !snap.unique || snap.sku !== sku || snap.item !== target.itemId || !data.price
+            ? 'unconfirmed'
+            : 'consistent';
+  return {
+    read_source: source,
+    observed_at: new Date().toISOString(),
+    page_loaded_at: snap.loaded ? new Date(snap.loaded).toISOString() : null,
+    observed_sku_id: snap.sku,
+    requested_sku_id: sku,
+    requested_sku_price: amount,
+    price_status: status,
+  };
+}
+
+// Checkpoints are explicit, private to the local account and never reused for a normal detail read.
+function parseQuoteList(kwargs) {
+  const label = String(kwargs.checkpoint || '');
+  if (
+    !/^[a-zA-Z0-9_-]{1,48}$/.test(label) ||
+    kwargs.sku ||
+    kwargs.reviews ||
+    kwargs.desc ||
+    kwargs['reuse-page'] ||
+    kwargs.reusePage
+  ) {
+    throw new CliError('INVALID_BATCH', '批量只接受商品号:规格号列表、英文断点名和可选的 --resume');
+  }
+  const raw = String(kwargs.id)
+    .split(',')
+    .map((k) => k.trim());
+  const keys = [...new Set(raw)];
+  if (keys.length > POLICY.maxTargets || keys.some((k) => !/^\d{8,16}:\d{6,20}$/.test(k))) {
+    throw new CliError('INVALID_BATCH', '每批最多 ' + POLICY.maxTargets + ' 个商品号:规格号，多个用半角逗号分隔');
+  }
+  return { label, keys, count: raw.length };
+}
+
+function checkProgress(state, keys) {
+  const now = Date.now();
+  const valid =
+    state &&
+    Object.keys(state).length === 4 &&
+    state.version === 1 &&
+    JSON.stringify(state.keys) === JSON.stringify(keys) &&
+    Number.isSafeInteger(state.started) &&
+    state.started <= now &&
+    Array.isArray(state.rows) &&
+    state.rows.length <= keys.length &&
+    state.rows.every((r, i) => {
+      const fields = [
+        'item_id',
+        'sku_id',
+        'price',
+        'price_source',
+        'requested_sku_price',
+        'price_status',
+        'observed_at',
+        'read_source',
+      ];
+      const price = (n) => n === null || (Number.isFinite(n) && n > 0);
+      const when = Date.parse(r?.observed_at);
+      return (
+        r &&
+        Object.keys(r).length === fields.length &&
+        fields.every((k) => Object.hasOwn(r, k)) &&
+        typeof r.item_id === 'string' &&
+        typeof r.sku_id === 'string' &&
+        keys[i] === r.item_id + ':' + r.sku_id &&
+        when >= state.started &&
+        when <= now &&
+        r.observed_at === new Date(when).toISOString() &&
+        price(r.price) &&
+        price(r.requested_sku_price) &&
+        r.read_source === 'navigation' &&
+        (r.price === null
+          ? r.price_source === null
+          : ['sku_matrix_default', 'item_summary', 'price_element'].includes(r.price_source)) &&
+        ['unknown', 'conflict', 'disabled', 'unconfirmed', 'consistent'].includes(r.price_status)
+      );
+    });
+  if (!valid) throw new CliError('CHECKPOINT_MISMATCH', '断点损坏或核价清单不匹配');
+  if (now - state.started >= POLICY.lifetimeMs) {
+    throw new CliError('CHECKPOINT_EXPIRED', '本批记录已过期，另取断点名重新核价');
+  }
+}
+
+function saveProgress(file, state) {
+  const temp = file + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(temp, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function progressFor(file, keys, resume) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!resume) {
+    if (stat) throw new CliError('CHECKPOINT_EXISTS', '断点已存在，使用原清单加 --resume true，或另取新名');
+    const state = { version: 1, started: Date.now(), keys, rows: [] };
+    saveProgress(file, state);
+    return state;
+  }
+  if (
+    !stat?.isFile() ||
+    stat.size > 32768 ||
+    stat.mode & 0o077 ||
+    (process.getuid && stat.uid !== process.getuid())
+  ) {
+    throw new CliError('CHECKPOINT_INVALID', '本机断点不存在、权限过宽或格式异常');
+  }
+  let state;
+  try {
+    state = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    throw new CliError('CHECKPOINT_INVALID', '无法读取或解析断点');
+  }
+  checkProgress(state, keys);
+  return state;
+}
+
+async function readQuotes(page, kwargs) {
+  const { keys, label, count } = parseQuoteList(kwargs);
+  const dir = process.env.TAOBAO_CHECKPOINT_DIR || join(homedir(), '.cache', 'opencli-taobao', 'quotes');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const folder = fs.lstatSync(dir);
+  if (!folder.isDirectory() || folder.mode & 0o077 || (process.getuid && folder.uid !== process.getuid())) {
+    throw new CliError('CHECKPOINT_INVALID', '断点目录必须是本用户私有的普通目录');
+  }
+  const file = join(dir, label + '.json'),
+    lock = join(dir, '.reading');
+  try {
+    fs.writeFileSync(lock, String(process.pid), { mode: 0o600, flag: 'wx' });
+  } catch (e) {
+    if (e.code === 'EEXIST') throw new CliError('BATCH_BUSY', '已有一批正在读取，先核对断点目录的 .reading 文件');
+    throw e;
+  }
+  try {
+    const state = progressFor(file, keys, kwargs.resume);
+    const history = state.rows.slice();
+    const fresh = [];
+    while (state.rows.length < keys.length && fresh.length < POLICY.perCall) {
+      if (state.rows.length) await page.wait(POLICY.pauseSeconds);
+      checkProgress(state, keys);
+      const [id, sku] = keys[state.rows.length].split(':');
+      const data = await readOne(page, { id, sku }, true);
+      // Allowlist only market amounts, identifiers and evidence. No page text, shop,
+      // buyer, tracking link, review, session data or cookies enter the checkpoint.
+      const row = {
+        item_id: id,
+        sku_id: sku,
+        price: data.price || null,
+        price_source: data.price_source,
+        requested_sku_price: data.requested_sku_price,
+        price_status: data.price_status,
+        observed_at: data.observed_at,
+        read_source: data.read_source,
+      };
+      state.rows.push(row);
+      fresh.push(row);
+      checkProgress(state, keys);
+      saveProgress(file, state);
+    }
+    const remaining = keys.length - state.rows.length;
+    return {
+      checkpoint: label,
+      requested: count,
+      distinct: keys.length,
+      complete: remaining === 0,
+      remaining,
+      expires_at: new Date(state.started + POLICY.lifetimeMs).toISOString(),
+      fresh,
+      history,
+      next: remaining ? '原命令增加 --resume true 继续余项' : null,
+    };
+  } finally {
+    fs.unlinkSync(lock);
+  }
+}
+
 export const command = cli({
   site: 'taobao',
   name: 'detail',
   access: 'read',
-  description: '获取淘宝商品详情 (程序化提取落地页图片、SKU变体矩阵与直达SKU链接、真实到手价、参数规格、详情长图与评价晒单)',
+  description: '读取商品页与分规格参考价，支持显式复用同一规格标签和断点核价。价格冲突需另核。批量使用 -f json。',
   domain: 'item.taobao.com',
   strategy: Strategy.COOKIE,
   browser: true,
   navigateBefore: false,
   args: [
-    { name: 'id', positional: true, required: true, help: '商品 ID 或淘宝/天猫商品链接（支持带 skuId=），例如: 818133532091' },
-    { name: 'sku', type: 'str', help: '指定优先选中的 SKU ID（不传时默认定位到主商品在售 SKU 并在 url 中带上 skuId）' },
+    { name: 'id', positional: true, required: true, help: '商品号或详情链接。批量用 商品号:规格号,商品号:规格号 并提供 --checkpoint' },
+    { name: 'sku', type: 'str', help: '指定要核对的规格号，优先于链接。未指定时仅推荐一个链接' },
+    { name: 'reuse-page', type: 'bool', default: false, help: '指定规格且标签匹配时允许读取近期已有页面，数据来源标为 open_page' },
+    { name: 'checkpoint', type: 'str', help: '批量核价的本地断点名，id 改为商品号:规格号列表，半角逗号分隔' },
+    { name: 'resume', type: 'bool', default: false, help: '显式读取同批断点继续余项。历史价与本次读取分开返回' },
     { name: 'reviews', type: 'bool', default: false, help: '是否抓取买家评价与实拍晒图' },
     { name: 'desc', type: 'bool', default: false, help: '是否抓取详情页图文长图与规格参数' },
   ],
@@ -251,78 +670,61 @@ export const command = cli({
     'sales',
     'sku_count',
     'selected_sku_id',
+    'requested_sku_price',
+    'price_status',
+    'read_source',
+    'observed_at',
     'images_count',
     'url',
   ],
-  func: async (page, kwargs) => {
-    const rawId = String(kwargs.id || '').trim();
-    const idMatch = rawId.match(/(\d{8,16})/);
-    if (!idMatch) {
-      throw new Error('无效的商品 ID: ' + rawId);
-    }
-    const itemId = idMatch[1];
-    const requestedSkuId = isValidSkuId(kwargs.sku) ? String(kwargs.sku).trim() : extractSkuIdFromUrl(rawId);
+  func: (page, kwargs) => (kwargs.checkpoint != null || kwargs.resume) ? readQuotes(page, kwargs) : readOne(page, kwargs),
+});
+
+async function readExpression(page, target, expand, expression) {
+  if (!expand) return page.evaluate(expression);
+  if (typeof page.evaluateOnce !== 'function') {
+    throw new CliError('SINGLE_EXECUTION_REQUIRED', '当前浏览器桥无法保证单次操作，已停止滚动和加载详情');
+  }
+  try {
+    return await page.evaluateOnce(expression);
+  } catch {
+    await confirmDetail(page, target);
+    throw new CliError('DETAIL_NOT_READY', '无法确认详情操作结果，已停止，不重复执行');
+  }
+}
+
+async function readOne(page, kwargs, quoteOnly = false) {
+    const target = targetFor(kwargs.id, kwargs.sku);
+    const { itemId, requestedSkuId, targetUrl } = target;
     const fetchReviews = Boolean(kwargs.reviews);
     const fetchDesc = Boolean(kwargs.desc);
-
-    let targetUrl = 'https://item.taobao.com/item.htm?id=' + itemId;
-    if (/^https?:\/\//i.test(rawId)) {
-      let parsed;
-      try {
-        parsed = new URL(rawId);
-      } catch {
-        throw new Error('无效的商品链接: ' + rawId);
-      }
-      if (!/(?:^|\.)(?:taobao|tmall)\.com$/i.test(parsed.hostname)) {
-        throw new Error('仅支持淘宝或天猫商品链接: ' + parsed.hostname);
-      }
-      parsed.protocol = 'https:';
-      if (requestedSkuId && !parsed.searchParams.get('skuId')) {
-        parsed.searchParams.set('skuId', requestedSkuId);
-      }
-      targetUrl = parsed.toString();
-    } else if (requestedSkuId) {
-      targetUrl += '&skuId=' + encodeURIComponent(requestedSkuId);
-    }
-
-    // Establish same-site Taobao referer before entering item LP to avoid cold-hit WAF slider
-    const currentHref = await page.evaluate(`location.href`).catch(() => '');
-    const onHealthyTaobao = /^https:\/\/(?:[a-z0-9-]+\.)*(?:taobao|tmall)\.com\//i.test(String(currentHref || ''))
-      && !/login|passport|sec\.|punish|captcha|verify/i.test(String(currentHref || ''));
-
-    if (!onHealthyTaobao) {
-      await page.goto('https://www.taobao.com');
-      await page.wait(2.0);
-    }
-
-    await page.evaluate(`location.href = ${JSON.stringify(targetUrl)}`);
-    await page.wait(4.5);
-
-    const state = await page.evaluate(`(${detectTaobaoPageState.toString()})()`);
-    if (state === 'blocked') {
-      throw new CliError(
-        'SECURITY_BLOCK',
-        '触发淘宝人机安全验证，请先在浏览器中手动完成验证后重试',
-        '命令已安全中止并停止后续请求，未自动重试。'
-      );
-    }
-    if (state === 'login') {
-      throw new AuthRequiredError('taobao.com', '淘宝商品详情需要已登录的浏览器会话，请先登录');
-    }
-
-    if (fetchDesc || fetchReviews) {
-      await page.evaluate(`
-        (async () => {
-          window.scrollTo(0, Math.min(1200, document.body.scrollHeight * 0.4));
-          await new Promise(r => setTimeout(r, 700));
-          window.scrollTo(0, Math.min(2800, document.body.scrollHeight * 0.75));
-          await new Promise(r => setTimeout(r, 800));
-        })()
-      `);
-    }
-
-    const detailData = await page.evaluate(`
+    const source = await openDetail(page, target, kwargs['reuse-page'] ?? kwargs.reusePage);
+    const initial = await confirmDetail(page, target);
+    const expand = fetchDesc || fetchReviews;
+    const detailData = await readExpression(page, target, expand, `
       (async () => {
+        const guard = () => {
+          const state = (${detectTaobaoPageState.toString()})();
+          if (state !== 'ok') return { guard_error: state };
+          const identity = (${detailIdentity.toString()})();
+          const CANONICAL_TAOBAO_HOSTS = new Set(${JSON.stringify([...CANONICAL_TAOBAO_HOSTS])});
+          const mismatch = (${matchTarget.toString()})(identity, ${JSON.stringify({ itemId, requestedSkuId })});
+          if (mismatch || !identity.ready || identity.loaded !== ${JSON.stringify(initial.loaded)} ||
+              identity.sku !== ${JSON.stringify(initial.sku)} || identity.item !== ${JSON.stringify(initial.item)}) {
+            return { guard_error: 'unavailable' };
+          }
+          return null;
+        };
+        if (${expand}) {
+          for (const [max, ratio, wait] of [[1200, 0.4, 700], [2800, 0.75, 800]]) {
+            const stop = guard();
+            if (stop) return stop;
+            window.scrollTo(0, Math.min(max, document.body.scrollHeight * ratio));
+            await new Promise(r => setTimeout(r, wait));
+          }
+          const stop = guard();
+          if (stop) return stop;
+        }
         function cleanImageUrl(src) {
           if (!src || typeof src !== 'string') return '';
           let s = src.trim();
@@ -334,11 +736,7 @@ export const command = cli({
           return s;
         }
 
-        function parsePrice(val) {
-          if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
-          const m = String(val || '').replace(/,/g, '').match(/(\\d+(?:\\.\\d+)?)/);
-          return m ? parseFloat(m[1]) : 0;
-        }
+        const exactPrices = ${exactPrices.toString()};
 
         function isAccessorySkuName(text, parsedPrice) {
           const t = String(text || '');
@@ -380,7 +778,7 @@ export const command = cli({
         const domShopAnchor = document.querySelector('a[href*="shop.taobao.com"], a[href*="store.taobao.com"], [class*="shopHeader--"] a[href], [class*="ShopInfo--"] a[href]');
         const sellerMeta = extractSellerMeta(res, domShopAnchor ? (domShopAnchor.getAttribute('href') || '') : '');
         let shopName = res?.componentsVO?.storeCardVO?.shopName || res?.seller?.shopName || res?.seller?.sellerNick || '淘宝店铺';
-        let shopRating = '4.8';
+        let shopRating = null;
         let shopService = [];
         const evaluates = res?.componentsVO?.storeCardVO?.evaluates || res?.seller?.evaluates || [];
         if (Array.isArray(evaluates) && evaluates.length > 0) {
@@ -441,13 +839,13 @@ export const command = cli({
         const sku2info = res?.skuCore?.sku2info || {};
         const defaultInfo = sku2info['0'] || null;
         let basePrice = 0;
+        let priceSource = null;
         let originalPrice = 0;
 
         if (defaultInfo) {
-          const mainP = parsePrice(defaultInfo.price?.priceText || defaultInfo.price?.priceMoney / 100);
-          const subP = parsePrice(defaultInfo.subPrice?.priceText || defaultInfo.subPrice?.priceMoney / 100);
-          const candidates = [mainP, subP].filter(n => n > 0);
+          const candidates = exactPrices(defaultInfo.price, defaultInfo.subPrice);
           if (candidates.length > 0) {
+            priceSource = 'sku_matrix_default';
             basePrice = Math.min(...candidates);
             const maxP = Math.max(...candidates);
             if (maxP > basePrice) originalPrice = maxP;
@@ -455,10 +853,9 @@ export const command = cli({
         }
         if (basePrice <= 0 && res?.componentsVO?.priceVO) {
           const pv = res.componentsVO.priceVO;
-          const p1 = parsePrice(pv.price?.priceText);
-          const p2 = parsePrice(pv.subPrice?.priceText || pv.extraPrice?.priceText);
-          const candidates = [p1, p2].filter(n => n > 0);
+          const candidates = exactPrices(pv.price, pv.subPrice || pv.extraPrice);
           if (candidates.length > 0) {
+            priceSource = 'item_summary';
             basePrice = Math.min(...candidates);
             const maxP = Math.max(...candidates);
             if (maxP > basePrice) originalPrice = maxP;
@@ -467,10 +864,8 @@ export const command = cli({
         if (basePrice <= 0) {
           const priceBlock = document.querySelector('[class*="block2--"], [class*="priceWrap--"], [class*="Price--priceText--"], [class*="Price--"], .tm-price, .tb-rmb-num');
           if (priceBlock && priceBlock.innerText) {
-            basePrice = parsePrice(priceBlock.innerText);
-          } else {
-            const m2 = bodyText.match(/[¥￥]\\s*(\\d+(?:\\.\\d+)?)/);
-            if (m2) basePrice = parseFloat(m2[1]);
+            basePrice = exactPrices({priceText: priceBlock.innerText})[0] || 0;
+            if (basePrice > 0) priceSource = 'price_element';
           }
         }
 
@@ -504,12 +899,10 @@ export const command = cli({
               }
               const name = names.join(' / ') || ('SKU-' + sku.skuId);
               const info = sku2info[String(sku.skuId)] || {};
-              const p1 = parsePrice(info.price?.priceText || (info.price?.priceMoney ? info.price.priceMoney / 100 : 0));
-              const p2 = parsePrice(info.subPrice?.priceText || (info.subPrice?.priceMoney ? info.subPrice.priceMoney / 100 : 0));
-              const priceNums = [p1, p2].filter(n => n > 0);
-              const skuPrice = priceNums.length > 0 ? Math.min(...priceNums) : basePrice;
+              const priceNums = exactPrices(info.price, info.subPrice);
+              const skuPrice = priceNums.length > 0 ? Math.min(...priceNums) : null;
               const skuOrigPrice = priceNums.length > 1 ? Math.max(...priceNums) : null;
-              const qty = info.quantity !== undefined ? Number(info.quantity) : 1;
+              const qty = info.quantity != null && info.quantity !== '' ? Number(info.quantity) : NaN;
               const isAccessory = isAccessorySkuName(name, skuPrice);
 
               skuVariants.push({
@@ -539,7 +932,7 @@ export const command = cli({
                   sku_id: String(val.vid || idx),
                   has_real_sku_id: false,
                   name,
-                  price: basePrice,
+                  price: null,
                   original_price: originalPrice || null,
                   quantity: null,
                   image_url: cleanImageUrl(val.image || ''),
@@ -564,7 +957,7 @@ export const command = cli({
               index: idx,
               has_real_sku_id: false,
               name: text,
-              price: basePrice,
+              price: null,
               image_url: skuImg,
               is_accessory: isAccessory,
               is_core_product: !isAccessory,
@@ -572,6 +965,16 @@ export const command = cli({
             });
           });
         }
+
+        // In batch mode no reviews, shop data or images cross the browser bridge.
+        if (${quoteOnly}) return {
+          title: Boolean(title),
+          page_url: window.location.href,
+          price: basePrice || null,
+          price_source: priceSource,
+          sku_variants: skuVariants.filter(v => v.has_real_sku_id && v.sku_id === ${JSON.stringify(requestedSkuId)})
+            .map(({sku_id,has_real_sku_id,price,disabled}) => ({sku_id,has_real_sku_id,price,disabled})),
+        };
 
         // 7. Promotional & Guarantee Tags
         const promoSet = new Set();
@@ -640,18 +1043,24 @@ export const command = cli({
         // 9. Long-Scroll Description Images (if requested)
         const descImages = [];
         if (${fetchDesc}) {
-          window.scrollTo(0, 1200);
-          await new Promise(r => setTimeout(r, 600));
-          window.scrollTo(0, 2400);
-          await new Promise(r => setTimeout(r, 600));
+          for (const offset of [1200, 2400]) {
+            const stop = guard();
+            if (stop) return stop;
+            window.scrollTo(0, offset);
+            await new Promise(r => setTimeout(r, 600));
+          }
 
           const descTab = Array.from(document.querySelectorAll('[class*="tabItem"], [role="tab"], a, button, div'))
             .find(el => /^(?:图文详情|商品详情|宝贝详情)$/.test((el.innerText || '').trim()));
           if (descTab) {
-            try { descTab.click(); } catch {}
+            const stop = guard();
+            if (stop) return stop;
+            descTab.click();
             await new Promise(r => setTimeout(r, 800));
           }
 
+          const stop = guard();
+          if (stop) return stop;
           const descEls = Array.from(document.querySelectorAll('#J_DivItemDesc img, [class*="desc--"] img, [class*="detailDesc--"] img, [class*="descImg"] img, [class*="desc-"] img, .descV8 img, #description img, [class*="content--"] img'));
           for (const d of descEls) {
             const raw = d.getAttribute('data-ks-lazyload') || d.getAttribute('data-src') || d.src || '';
@@ -766,9 +1175,12 @@ export const command = cli({
               const script = document.createElement('script');
               script.src = 'https://rate.tmall.com/list_detail_rate.htm?itemId=' + ${JSON.stringify(itemId)} + (sellerId ? '&sellerId=' + sellerId : '') + '&order=3&currentPage=1&content=1&callback=' + cb;
               script.onerror = () => cleanup({ review_count: reviewData.review_count, reviews: [] });
+              const stop = guard();
+              if (stop) return cleanup(stop);
               document.head.appendChild(script);
               setTimeout(() => cleanup({ review_count: reviewData.review_count, reviews: [] }), 6000);
             });
+            if (fetched.guard_error) return fetched;
             reviewData.review_count = fetched.review_count || reviewData.review_count;
             for (const r of (fetched.reviews || [])) {
               const key = (r.date || '') + '|' + (r.content || '').slice(0, 30);
@@ -781,22 +1193,17 @@ export const command = cli({
           }
         }
 
-        // Capture top SKU/real base price when basePrice is 0
-        if (basePrice <= 0 && skuVariants.length > 0) {
-          const corePrices = skuVariants.filter(s => !s.is_accessory && !s.disabled && s.price > 0).map(s => s.price);
-          if (corePrices.length > 0) basePrice = Math.min(...corePrices);
-        }
-
         return {
           item_id: ${JSON.stringify(itemId)},
           title,
-          price: basePrice,
+          price: basePrice || null,
+          price_source: priceSource,
           original_price: originalPrice > basePrice ? originalPrice : null,
           shop: String(shopName || '').trim(),
           seller_id: sellerMeta.seller_id,
           shop_id: sellerMeta.shop_id,
           shop_url: sellerMeta.shop_url,
-          shop_rating: String(shopRating || '4.8'),
+          shop_rating: shopRating,
           shop_service: shopService,
           location,
           sales: salesText,
@@ -808,20 +1215,28 @@ export const command = cli({
           specifications: specs,
           desc_images: descImages,
           reviews: reviewData,
-          page_url: location.href,
+          page_url: window.location.href,
           url: 'https://item.taobao.com/item.htm?id=' + ${JSON.stringify(itemId)},
           extraction_mode: res ? 'ice_app_context' : 'dom_fallback',
         };
       })()
     `);
 
-    return enrichDetailWithSkuUrls(detailData, {
-      itemId,
-      requestedUrl: rawId,
-      requestedSkuId,
-    });
-  }
-});
+    if (detailData?.guard_error) checkState(detailData.guard_error);
+    const final = await confirmDetail(page, target);
+    if (
+      !detailData?.title ||
+      !detailData.page_url ||
+      initial.loaded !== final.loaded || initial.sku !== final.sku || initial.item !== final.item ||
+      matchTarget({ ...final, href: detailData.page_url }, target) ||
+      (source === 'open_page' && (final.sku !== requestedSkuId || final.item !== itemId))
+    ) {
+      throw new CliError('DETAIL_NOT_READY', '页面内容不足或读取中发生切换');
+    }
+    const observed = { ...detailData, ...summarizePrice(detailData, target, final, source) };
+    if (quoteOnly) return observed;
+    return enrichDetailWithSkuUrls(observed, { itemId, requestedUrl: targetUrl, requestedSkuId });
+}
 
 export const __test__ = {
   isValidSkuId,

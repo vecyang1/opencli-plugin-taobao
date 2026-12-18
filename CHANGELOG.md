@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-18
+
+- 单项详情直接打开商品，按需复用同一已选规格的近期页面。分开返回商品参考价、规格表价格、页面来源和观察时间。拒绝区间、负数、分值冲突、重复规格号及未就绪或控件矛盾的页面，忽略禁用或未勾选的控件。
+- 在 `detail` 内增加 `--checkpoint` 和 `--resume`，按商品和规格成对去重，分离本次与历史记录，限量串行并在验证或登录时停止。
+- 搜索核对关键词及实际页码，卡片更新不能单独证明翻页。加载图文、补充评论和翻页只允许执行一次。登录、验证、数据缺失或翻页停滞时报告明确错误。
+- 显式页数与全量搜索保留目标页中的全部去重商品。明确指定商品数后按此截断，修复每页隐含 48 件或 50 件上限造成的漏项。
+- 安装器支持只同步指定适配器并跳过浏览器桥重启。排除草稿，补充断点、异常和断网 Chromium 的回归测试。
+
 ## [2026-12-13] - 2026-12-13
 
 ### Maintenance

@@ -19,7 +19,7 @@ function fileHash(fp) {
 }
 
 describe('opencli-plugin-taobao Adapter Contracts & Injected Script Syntax', () => {
-  const files = fs.readdirSync(ADAPTERS_DIR).filter((f) => f.endsWith('.js') && !f.endsWith('.test.js'));
+  const files = fs.readdirSync(ADAPTERS_DIR).filter((f) => /^[A-Za-z0-9_-]+\.js$/.test(f));
 
   test('has all expected Taobao adapters including new parity commands', () => {
     const expected = [
