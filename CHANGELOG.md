@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2026-12-21] - 2026-12-21
+
+### Added
+- `clis/taobao/shop.js`: Absorbed JustOneAPI `shop-product-list-v6` capabilities — added `seller:<sellerId>` / `store.taobao.com` lookup resolution, `comprehensive` and `favorites` (`hotkeep_desc`) sort options, tightened sales regex, `biz30_sold`, `shop_id`, and `seller_id` fields, and removed leftover `shop-product-list-v6.todo.js` scaffold.
+- `tests/market_and_reviews.test.js`: Added regression test verifying `resolveShopTargetUrl` (`seller:<id>`, `favorites`, `comprehensive`) and `parseExactMonthlySales`.
+
 ## [1.4.0] - 2026-12-18
 
 - 单项详情直接打开商品，按需复用同一已选规格的近期页面。分开返回商品参考价、规格表价格、页面来源和观察时间。拒绝区间、负数、分值冲突、重复规格号及未就绪或控件矛盾的页面，忽略禁用或未勾选的控件。
